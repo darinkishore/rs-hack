@@ -1,0 +1,288 @@
+# Hand-authored groupings for splitting `crates/runtime/src/lib.rs` (9078 LOC, 187 items)
+# into ~18 semantic modules.
+#
+# Items NOT listed here stay in lib.rs (residue). The residue retains:
+#   - 11 top-level constants
+#   - `pub mod single_node;` (existing sibling module — untouched)
+#   - 5 `pub mod core/e2b/substrate/template/types { pub use ... }` re-export modules
+#
+# All public-API stability is preserved via `pub use <module>::*;` (ReexportPolicy::GlobReexport)
+# in lib.rs after the split.
+
+[refactor]
+input = "/Users/darin/tmp/runtime-split/containerization/crates/runtime/src/lib.rs"
+reexport_policy = "glob"
+
+# ----- Disk pressure ----------------------------------------------------------
+[modules.disk_pressure]
+items = [
+    "DiskPressureProbe",
+    "HostDiskPressureProbeError",
+    "HostDiskPressureProbe",
+    "DiskPressureError",
+    "DiskPressureReport",
+    "RuntimeDiskPressureGuard",
+]
+
+# ----- Preflight --------------------------------------------------------------
+[modules.preflight]
+items = [
+    "RuntimePreflight",
+    "RuntimePreflightReport",
+    "RuntimePreflightError",
+]
+
+# ----- Trait/contract surface -------------------------------------------------
+[modules.contracts]
+items = [
+    "SnapshotRestoreRequest",
+    "WarmPoolRestoreRequest",
+    "WarmPoolSessionLauncher",
+    "WarmPoolCheckoutRequest",
+    "WarmPoolSessionCheckout",
+    "SessionTerminationRequest",
+    "SessionTerminator",
+    "ReconciliationExecutor",
+    "StuckVmCleaner",
+    "HostProcessTerminationRequest",
+    "HostProcessTerminator",
+    "SnapshotSessionLauncher",
+    "RuntimePortRouter",
+    "RuntimeSessionStop",
+    "RuntimeReadinessProbe",
+    "RuntimeContinuationSnapshotSource",
+    "RuntimeCommandStartReport",
+    "RuntimeInteractiveProcessStartReport",
+    "RuntimeCommandRunner",
+    "RuntimeInteractiveProcess",
+    "RuntimeInteractiveProcessRunner",
+    "TemplateCommandRunner",
+]
+
+# ----- Benchmark / evidence writers -------------------------------------------
+[modules.benchmark]
+items = [
+    "RuntimeBenchmarkEvidenceError",
+    "RuntimeBenchmarkEvidenceWriter",
+    "RuntimeOverheadEvidenceWriter",
+]
+
+# ----- Host filesystem scan ---------------------------------------------------
+[modules.host_scan]
+items = [
+    "RuntimeHostScanError",
+    "RuntimeHostScanner",
+    "read_marker_entries",
+    "system_time_epoch_seconds",
+]
+
+# ----- Restart recovery -------------------------------------------------------
+[modules.restart_recovery]
+items = [
+    "RuntimeRestartRecovery",
+    "RuntimeRestartRecoveryReport",
+    "RuntimeRestartRecoveryError",
+    "restart_resource_kind_label",
+]
+
+# ----- Filesystem reconciliation ----------------------------------------------
+[modules.filesystem_reconciler]
+items = [
+    "RuntimeFilesystemReconciler",
+    "ActiveVmRuntimeMetadata",
+    "RuntimeHostProcessStuckVmCleaner",
+    "RuntimeHostProcessStuckVmCleanerError",
+    "CommandHostProcessTerminator",
+    "CommandHostProcessTerminateError",
+    "RuntimeFilesystemReconcilerError",
+    "host_process_command",
+    "process_command_matches_executable",
+    "validate_marker_id",
+    "remove_marker_path",
+    "write_active_vm_heartbeat",
+    "unique_process_match",
+    "ambiguous_process_error",
+    "finite_process_error",
+    "filesystem_exit_error",
+    "parse_single_filesystem_entry",
+    "parse_filesystem_entries",
+    "parse_filesystem_entry_line",
+    "parse_filesystem_mode",
+]
+
+# ----- Hygiene maintenance ----------------------------------------------------
+[modules.hygiene]
+items = [
+    "RuntimeSnapshotArtifactGc",
+    "RuntimeLogRotation",
+    "RuntimeHygieneMaintenanceReport",
+    "RuntimeHygieneMaintenanceError",
+    "RuntimeHygieneMaintenance",
+    "RuntimeHygieneMaintenanceHandle",
+    "snapshot_artifact_integrity",
+    "delete_firkin_snapshot_file",
+    "runtime_timestamps",
+]
+
+# ----- Warm pool maintenance, checkout, supervision ---------------------------
+[modules.warm_pool]
+items = [
+    "WarmPoolMaintenanceError",
+    "WarmPoolCheckoutError",
+    "WarmPoolMaintenanceReport",
+    "WarmPoolCheckoutReport",
+    "WarmPoolCheckoutResult",
+    "RuntimeWarmPoolMaintain",
+    "RuntimeWarmPoolCheckout",
+    "SnapshotWarmPoolCheckoutError",
+    "RuntimeSnapshotWarmPool",
+    "RuntimeWarmPoolReplenishmentFailure",
+    "RuntimeWarmPoolReplenishmentReport",
+    "RuntimeWarmPoolSupervisor",
+    "RuntimeWarmPoolService",
+    "RuntimeWarmPoolServiceHandle",
+]
+
+# ----- Interactive process plumbing ------------------------------------------
+[modules.interactive]
+items = [
+    "CoreInteractiveProcess",
+    "CoreInteractivePtyProcess",
+    "interactive_exec_builder",
+    "envd_pty_to_core",
+    "core_process_pid",
+    "interactive_report",
+    "spawn_output_capture",
+    "runtime_command_process_id",
+    "start_core_interactive_streams",
+    "start_core_interactive_pty",
+]
+
+# ----- Active session / restoration ------------------------------------------
+[modules.session]
+items = [
+    "ActiveSessionReservation",
+    "SnapshotRestoreReport",
+    "SnapshotRestoreError",
+    "snapshot_restore_error_to_backend",
+    "snapshot_output_disk_root",
+    "write_snapshot_artifact_sidecars",
+]
+
+# ----- Cube sandbox creation -------------------------------------------------
+[modules.cube_sandbox]
+items = [
+    "RuntimeCubeSandboxCreateConfig",
+    "RuntimeCubeSandboxCreateReport",
+    "RuntimeCubeSandboxCreateError",
+    "RuntimeCubeSandboxCreate",
+    "RuntimeCubeSandboxFollowupReport",
+    "RuntimeCubeSandboxFollowup",
+    "RuntimeCubeSandboxFollowupConfig",
+    "runtime_create_error_to_backend",
+    "disk_pressure_to_capacity_error",
+]
+
+# ----- Soak / product testing ------------------------------------------------
+[modules.soak]
+items = [
+    "RuntimeProductSoakConfig",
+    "RuntimeProductSoakStepCounts",
+    "RuntimeProductSoakRunner",
+    "soak_step_index",
+]
+
+# ----- Firkin runtime adapter ------------------------------------------------
+[modules.adapter]
+items = [
+    "FirkinRuntimeSession",
+    "FirkinRuntimeProcessRecord",
+    "FirkinRuntimeProcessKey",
+    "FirkinRuntimeAdapterState",
+    "ActiveRestoreAdmission",
+    "ActiveQueueWaiter",
+    "FirkinRuntimeAdapter",
+    "FirkinRuntimeSandboxEnvdAdapter",
+]
+
+# ----- Template warm pool / build --------------------------------------------
+# (Module name avoids collision with the inline `pub mod template { pub use firkin_template::*; }`
+# re-export module that stays in lib.rs.)
+[modules.template_build]
+items = [
+    "FirkinWarmTemplateMaintainReport",
+    "FirkinWarmTemplateMaintainer",
+    "FirkinWarmTemplateMaintainerHandle",
+    "TemplateBuildRuntimeRequest",
+    "RuntimeTemplateBuildError",
+    "CoreTemplateCommandError",
+    "CoreTemplateCommandRunner",
+    "RuntimeTemplateBuildReport",
+    "RuntimeTemplateBuildSnapshot",
+    "prepared_template_integrity",
+    "prepared_template_artifact_integrity",
+    "verify_prepared_template_integrity",
+    "freshness_sync_gate_for_request",
+    "freshness_sync_checkout_for_request",
+]
+
+# ----- Code interpreter HTTP server ------------------------------------------
+[modules.interpreter]
+# Tokio extension traits provide `.read()` / `.write_all()` on TcpStream. They're invoked
+# via method-call syntax, so they don't appear as identifier references in the AST and the
+# kit's import inference can't pick them up automatically. Listed explicitly here.
+extra_uses = [
+    "use tokio::io::AsyncReadExt;",
+    "use tokio::io::AsyncWriteExt;",
+]
+items = [
+    "FirkinHttpRequest",
+    "CodeInterpreterExecuteRequest",
+    "serve_firkin_code_interpreter",
+    "handle_code_interpreter_request",
+    "execute_code_interpreter_request",
+    "code_interpreter_process_request",
+    "code_interpreter_context_path",
+    "code_interpreter_http_response",
+    "json_http_response",
+    "http_response",
+    "read_firkin_http_request",
+    "find_http_header_end",
+    "http_content_length",
+    "code_interpreter_timestamp_nanos",
+]
+
+# ----- Continuation snapshot capture / restore -------------------------------
+[modules.continuation_snapshot]
+items = [
+    "ContinuationSnapshotReport",
+    "ContinuationSnapshotError",
+    "ContinuationSnapshotRestoreReport",
+    "RuntimeContinuationSnapshotCapture",
+    "RuntimeContinuationSnapshotRestore",
+    "RuntimeSnapshotRestore",
+    "CoreSnapshotSessionLaunchError",
+    "CoreSnapshotSessionLauncher",
+    "runtime_continuation_snapshot_path",
+]
+
+# ----- Orchestration: restart, stuck-vm cleanup, session terminate ----------
+[modules.orchestration]
+items = [
+    "RestartReconciliation",
+    "RuntimeStuckVmCleanup",
+    "RuntimeSessionTerminate",
+    "ReconciliationRuntimeError",
+    "StuckVmRuntimeError",
+    "SessionTerminationError",
+    "ReconciliationRuntimeReport",
+    "StuckVmRuntimeReport",
+    "SessionTerminationReport",
+]
+
+# ----- Container snapshot sink -----------------------------------------------
+[modules.container_snapshot_sink]
+items = [
+    "PersistedContainerSnapshotState",
+    "CoreContainerSnapshotSink",
+]

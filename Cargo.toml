@@ -3,6 +3,7 @@ members = [
     "rs-hack",
     "rshack",
     "rs-hack-mcp",
+    "rs-refactor-kit",
 ]
 resolver = "2"
 
