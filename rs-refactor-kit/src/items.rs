@@ -94,6 +94,19 @@ pub fn impl_owner_name(item: &ItemImpl) -> Option<String> {
     type_last_ident(self_ty)
 }
 
+/// Return the trait name implemented by an `impl Trait for Type` block, if any.
+///
+/// Inherent impls return `None`.
+///
+/// `impl std::fmt::Debug for Foo {}` -> `Some("Debug")`
+/// `impl<T> PortProxyIo for T where ... {}` -> `Some("PortProxyIo")`
+pub fn impl_trait_name(item: &ItemImpl) -> Option<String> {
+    item.trait_
+        .as_ref()
+        .and_then(|(_, path, _)| path.segments.last())
+        .map(|segment| segment.ident.to_string())
+}
+
 fn type_last_ident(ty: &Type) -> Option<String> {
     match ty {
         Type::Path(TypePath { path, qself: _ }) => {
@@ -132,19 +145,10 @@ pub fn extract_bundles(file: &File, targets: Option<&[String]>) -> (Vec<ItemBund
     let mut consumed: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for (i, item) in file.items.iter().enumerate() {
         if let Item::Impl(imp) = item
-            && let Some(owner) = impl_owner_name(imp)
+            && let Some(owner) = impl_bundle_owner(imp, &by_name, target_set.as_ref())
         {
-            // Honor target filter for the *owner*: if filtering, only attach impls
-            // whose owner is being moved.
-            if let Some(set) = &target_set
-                && !set.contains(owner.as_str())
-            {
-                continue;
-            }
-            if let Some((owner_idx, _)) = by_name.get(&owner) {
-                attached.entry(*owner_idx).or_default().push(i);
-                consumed.insert(i);
-            }
+            attached.entry(owner).or_default().push(i);
+            consumed.insert(i);
         }
     }
 
@@ -196,6 +200,40 @@ pub fn extract_bundles(file: &File, targets: Option<&[String]>) -> (Vec<ItemBund
     // we already removed those from residue via `consumed`. But unattached impls stay.
     let _ = consumed; // explicit no-op for clarity
     (bundles, residue)
+}
+
+fn impl_bundle_owner(
+    imp: &ItemImpl,
+    by_name: &HashMap<String, (usize, ItemKind)>,
+    target_set: Option<&std::collections::HashSet<&str>>,
+) -> Option<usize> {
+    if let Some(owner) = impl_owner_name(imp)
+        && let Some(owner_idx) = eligible_owner(&owner, by_name, target_set)
+    {
+        return Some(owner_idx);
+    }
+
+    if let Some(owner) = impl_trait_name(imp)
+        && let Some(owner_idx) = eligible_owner(&owner, by_name, target_set)
+    {
+        return Some(owner_idx);
+    }
+
+    None
+}
+
+fn eligible_owner(
+    owner: &str,
+    by_name: &HashMap<String, (usize, ItemKind)>,
+    target_set: Option<&std::collections::HashSet<&str>>,
+) -> Option<usize> {
+    if let Some(set) = target_set
+        && !set.contains(owner)
+    {
+        return None;
+    }
+
+    by_name.get(owner).map(|(owner_idx, _)| *owner_idx)
 }
 
 #[cfg(test)]
@@ -260,6 +298,8 @@ mod tests {
             .collect();
         assert_eq!(impl_owner_name(impls[0]).as_deref(), Some("Foo"));
         assert_eq!(impl_owner_name(impls[1]).as_deref(), Some("Foo"));
+        assert_eq!(impl_trait_name(impls[0]).as_deref(), None);
+        assert_eq!(impl_trait_name(impls[1]).as_deref(), Some("Display"));
     }
 
     #[test]
@@ -300,18 +340,48 @@ mod tests {
 
     #[test]
     fn impl_for_external_type_lands_in_residue() {
-        // impl Trait for HashMap — HashMap not defined here, so this impl can't bundle.
+        // impl external::Trait for HashMap — neither the self type nor trait is defined
+        // here, so this impl can't bundle.
         let f = parse(indoc! {"
-            pub trait Marker {}
-            impl Marker for std::collections::HashMap<String, u32> {}
+            pub struct Foo;
+            impl external::Marker for std::collections::HashMap<String, u32> {}
         "});
         let (bundles, residue) = extract_bundles(&f, None);
-        // `Marker` bundles solo. The impl for HashMap stays in residue (its owner isn't here).
+        // `Foo` bundles solo. The impl for HashMap stays in residue (its owners aren't here).
         assert_eq!(bundles.len(), 1);
-        assert_eq!(bundles[0].name, "Marker");
+        assert_eq!(bundles[0].name, "Foo");
         assert_eq!(bundles[0].impls.len(), 0);
         assert_eq!(residue.len(), 1);
         assert!(matches!(residue[0], Item::Impl(_)));
+    }
+
+    #[test]
+    fn impl_for_local_trait_blanket_impl_attaches_to_trait_bundle() {
+        let f = parse(indoc! {"
+            pub trait PortProxyIo: AsyncRead + AsyncWrite + Send + Unpin {}
+            impl<T> PortProxyIo for T where T: AsyncRead + AsyncWrite + Send + Unpin {}
+        "});
+        let (bundles, residue) = extract_bundles(&f, Some(&["PortProxyIo".into()]));
+        assert_eq!(bundles.len(), 1);
+        assert_eq!(bundles[0].name, "PortProxyIo");
+        assert_eq!(bundles[0].impls.len(), 1);
+        assert!(residue.is_empty());
+    }
+
+    #[test]
+    fn trait_impl_prefers_local_self_type_over_local_trait() {
+        let f = parse(indoc! {"
+            pub trait Marker {}
+            pub struct Foo;
+            impl Marker for Foo {}
+        "});
+        let (bundles, residue) = extract_bundles(&f, None);
+        assert_eq!(bundles.len(), 2);
+        assert_eq!(bundles[0].name, "Marker");
+        assert_eq!(bundles[0].impls.len(), 0);
+        assert_eq!(bundles[1].name, "Foo");
+        assert_eq!(bundles[1].impls.len(), 1);
+        assert!(residue.is_empty());
     }
 
     #[test]

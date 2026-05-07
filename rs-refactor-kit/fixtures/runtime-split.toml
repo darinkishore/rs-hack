@@ -145,6 +145,13 @@ items = [
 
 # ----- Interactive process plumbing ------------------------------------------
 [modules.interactive]
+# Tokio extension traits provide `.read()` / `.write_all()` on stdin/pty handles. The
+# kit's import inference can't surface trait extension methods (they're invoked by
+# method-call, not as identifier references); listed here so they travel along.
+extra_uses = [
+    "use tokio::io::AsyncReadExt;",
+    "use tokio::io::AsyncWriteExt;",
+]
 items = [
     "CoreInteractiveProcess",
     "CoreInteractivePtyProcess",
@@ -194,6 +201,7 @@ items = [
 
 # ----- Firkin runtime adapter ------------------------------------------------
 [modules.adapter]
+extra_uses = ["use base64::Engine as _;"]
 items = [
     "FirkinRuntimeSession",
     "FirkinRuntimeProcessRecord",
@@ -234,6 +242,7 @@ items = [
 extra_uses = [
     "use tokio::io::AsyncReadExt;",
     "use tokio::io::AsyncWriteExt;",
+    "use base64::Engine as _;",
 ]
 items = [
     "FirkinHttpRequest",
@@ -254,6 +263,11 @@ items = [
 
 # ----- Continuation snapshot capture / restore -------------------------------
 [modules.continuation_snapshot]
+# Anonymous trait imports (`use base64::Engine as _`) are invoked via method-call;
+# the kit can't surface the trait without type info. The actual `.encode()` callers
+# in this module are themselves `#[cfg(feature = "snapshot")]`, so cfg-gate the
+# import to match.
+extra_uses = ['#[cfg(feature = "snapshot")] use base64::Engine as _;']
 items = [
     "ContinuationSnapshotReport",
     "ContinuationSnapshotError",

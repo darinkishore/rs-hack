@@ -18,6 +18,22 @@ path = "src/lib.rs"
 name = "split-by-grouping"
 path = "src/bin/split_by_grouping.rs"
 
+[[bin]]
+name = "split-into-crates"
+path = "src/bin/split_into_crates.rs"
+
+[[bin]]
+name = "extract-module-crate"
+path = "src/bin/extract_module_crate.rs"
+
+[[bin]]
+name = "check-crate-edges"
+path = "src/bin/check_crate_edges.rs"
+
+[[bin]]
+name = "check-cargo-diagnostics"
+path = "src/bin/check_cargo_diagnostics.rs"
+
 [dependencies]
 syn = { version = "2.0", features = ["full", "extra-traits", "visit", "visit-mut", "parsing", "printing"] }
 quote = "1.0"
@@ -30,6 +46,7 @@ thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"
+toml_edit = "0.22"
 clap = { version = "4.5", features = ["derive"] }
 similar = "2.3"
 

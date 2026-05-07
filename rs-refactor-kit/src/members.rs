@@ -43,19 +43,73 @@ fn walk(tokens: TokenStream, out: &mut DotAccesses) {
             // Don't pick up `..` (range) — that's two `.` puncts with Joint spacing.
             // Also skip `.0`, `.1` (tuple field) — those are Literal not Ident.
             let name = ident.to_string();
-            // Method call if followed by `(`.
-            if let Some(TokenTree::Group(g)) = collected.get(i + 2)
-                && g.delimiter() == proc_macro2::Delimiter::Parenthesis
-            {
+            if is_method_call_after_ident(&collected, i + 2) {
                 out.methods.insert(name);
             } else {
                 out.fields.insert(name);
             }
         }
+        if let TokenTree::Ident(_) = &collected[i]
+            && is_path_separator_at(&collected, i + 1)
+            && let Some(TokenTree::Ident(method)) = collected.get(i + 3)
+            && is_method_call_after_ident(&collected, i + 4)
+        {
+            out.methods.insert(method.to_string());
+        }
+        if let TokenTree::Ident(_) = &collected[i]
+            && let Some(TokenTree::Group(group)) = collected.get(i + 1)
+            && group.delimiter() == proc_macro2::Delimiter::Brace
+        {
+            collect_struct_literal_fields(group.stream(), out);
+        }
         // Recurse into groups.
         if let TokenTree::Group(g) = &collected[i] {
             walk(g.stream(), out);
         }
+    }
+}
+
+fn collect_struct_literal_fields(tokens: TokenStream, out: &mut DotAccesses) {
+    let collected: Vec<TokenTree> = tokens.into_iter().collect();
+    for i in 0..collected.len() {
+        if let TokenTree::Ident(ident) = &collected[i] {
+            match collected.get(i + 1) {
+                Some(TokenTree::Punct(p)) if p.as_char() == ':' || p.as_char() == ',' => {
+                    out.fields.insert(ident.to_string());
+                }
+                None => {
+                    out.fields.insert(ident.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn is_path_separator_at(collected: &[TokenTree], i: usize) -> bool {
+    matches!(
+        (collected.get(i), collected.get(i + 1)),
+        (Some(TokenTree::Punct(p1)), Some(TokenTree::Punct(p2)))
+            if p1.as_char() == ':'
+                && p1.spacing() == Spacing::Joint
+                && p2.as_char() == ':'
+    )
+}
+
+/// Whether the tokens following a `.IDENT` form a method call.
+///
+/// Handles two shapes:
+/// * `.method(...)` — a `Group(Paren)` immediately after the ident.
+/// * `.method::<T>(...)` — a `::` (two `Punct(:)` with `Joint` then `Alone` spacing) indicating
+///   turbofish; the `(` may be several tokens away after the type args, but the `::` after a
+///   method-position ident is enough to disambiguate from field access.
+fn is_method_call_after_ident(collected: &[TokenTree], i: usize) -> bool {
+    match collected.get(i) {
+        Some(TokenTree::Group(g)) if g.delimiter() == proc_macro2::Delimiter::Parenthesis => true,
+        Some(TokenTree::Punct(p1)) if p1.as_char() == ':' && p1.spacing() == Spacing::Joint => {
+            matches!(collected.get(i + 1), Some(TokenTree::Punct(p2)) if p2.as_char() == ':')
+        }
+        _ => false,
     }
 }
 
@@ -84,6 +138,52 @@ pub fn apply_member_visibility_bumps(
     residue: &mut [Item],
     name_to_module: &HashMap<String, String>,
 ) -> MemberBumpReport {
+    let pub_crate: Visibility = syn::parse_str("pub(crate)").expect("pub(crate) parses");
+    apply_member_visibility_bumps_with(bundles, residue, &[], name_to_module, pub_crate)
+}
+
+/// Like [`apply_member_visibility_bumps`], but also scans read-only residue items that
+/// live outside the parent file, such as `mod child;` declarations backed by child files.
+///
+/// These extra items can force visibility bumps on moved bundle members without being
+/// mutated themselves.
+pub fn apply_member_visibility_bumps_with_extra_residue(
+    bundles: &mut [ItemBundle],
+    residue: &mut [Item],
+    extra_residue_scan_items: &[Item],
+    name_to_module: &HashMap<String, String>,
+) -> MemberBumpReport {
+    let pub_crate: Visibility = syn::parse_str("pub(crate)").expect("pub(crate) parses");
+    apply_member_visibility_bumps_with(
+        bundles,
+        residue,
+        extra_residue_scan_items,
+        name_to_module,
+        pub_crate,
+    )
+}
+
+/// Cross-crate counterpart to [`apply_member_visibility_bumps`].
+///
+/// When an extracted crate calls an inherent method or touches a field owned by another
+/// extracted crate, `pub(crate)` is still private to the wrong crate. This variant bumps
+/// matched fields and inherent methods all the way to `pub`.
+pub fn apply_member_visibility_bumps_to_pub(
+    bundles: &mut [ItemBundle],
+    residue: &mut [Item],
+    name_to_module: &HashMap<String, String>,
+) -> MemberBumpReport {
+    let pub_vis: Visibility = syn::parse_str("pub").expect("pub parses");
+    apply_member_visibility_bumps_with(bundles, residue, &[], name_to_module, pub_vis)
+}
+
+fn apply_member_visibility_bumps_with(
+    bundles: &mut [ItemBundle],
+    residue: &mut [Item],
+    extra_residue_scan_items: &[Item],
+    name_to_module: &HashMap<String, String>,
+    target_vis: Visibility,
+) -> MemberBumpReport {
     // Pass 1: per-module accesses.
     let mut accesses_per_module: HashMap<String, DotAccesses> = HashMap::new();
     for b in bundles.iter() {
@@ -108,10 +208,13 @@ pub fn apply_member_visibility_bumps(
         residue_entry.fields.extend(from.fields);
         residue_entry.methods.extend(from.methods);
     }
+    for item in extra_residue_scan_items {
+        let from = collect_dot_accesses(item.to_token_stream());
+        residue_entry.fields.extend(from.fields);
+        residue_entry.methods.extend(from.methods);
+    }
 
     let mut report = MemberBumpReport::default();
-    let pub_crate: Visibility = syn::parse_str("pub(crate)").expect("pub(crate) parses");
-
     // Helper: bump fields/methods on a single Item, assuming this item lives in `own_module`.
     let mut bump_item = |item: &mut Item, owner_name: &str, own_module: &str| {
         // Field bumping (struct, enum-variant fields, union).
@@ -120,7 +223,7 @@ pub fn apply_member_visibility_bumps(
             owner_name,
             own_module,
             &accesses_per_module,
-            &pub_crate,
+            &target_vis,
             &mut report,
         );
     };
@@ -158,7 +261,7 @@ pub fn apply_member_visibility_bumps(
                 imp,
                 &own_module,
                 &accesses_per_module,
-                &pub_crate,
+                &target_vis,
                 &mut report,
             );
         }
@@ -169,7 +272,7 @@ pub fn apply_member_visibility_bumps(
         if imp.trait_.is_some() {
             continue;
         }
-        bump_impl_methods(imp, "", &accesses_per_module, &pub_crate, &mut report);
+        bump_impl_methods(imp, "", &accesses_per_module, &target_vis, &mut report);
     }
 
     report
@@ -227,6 +330,9 @@ fn bump_named_fields(
             && accessed_from_other_module(&name, own_module, accesses, AccessKind::Field)
             && matches!(f.vis, Visibility::Inherited)
         {
+            if matches!(pub_crate, Visibility::Public(_)) {
+                allow_missing_docs(&mut f.attrs);
+            }
             f.vis = pub_crate.clone();
             report.fields_bumped.push((owner_name.to_string(), name));
         }
@@ -248,9 +354,22 @@ fn bump_impl_methods(
             continue;
         }
         if accessed_from_other_module(&name, own_module, accesses, AccessKind::Method) {
+            if matches!(pub_crate, Visibility::Public(_)) {
+                allow_missing_docs(&mut f.attrs);
+            }
             f.vis = pub_crate.clone();
             report.methods_bumped.push((owner.clone(), name));
         }
+    }
+}
+
+fn allow_missing_docs(attrs: &mut Vec<syn::Attribute>) {
+    let already_allowed = attrs.iter().any(|attr| {
+        attr.path().is_ident("allow") && attr.to_token_stream().to_string().contains("missing_docs")
+    });
+    let has_docs = attrs.iter().any(|attr| attr.path().is_ident("doc"));
+    if !already_allowed && !has_docs {
+        attrs.push(syn::parse_quote!(#[allow(missing_docs)]));
     }
 }
 
@@ -343,6 +462,44 @@ mod tests {
     }
 
     #[test]
+    fn cross_crate_struct_literal_field_bumps_to_pub() {
+        let f: syn::File = parse_file(indoc! {"
+            pub struct Stream {
+                receiver: u32,
+            }
+            pub struct Adapter;
+            impl Adapter { pub fn use_it(&self, receiver: u32) { let _ = Stream { receiver }; } }
+        "})
+        .unwrap();
+        let (mut bundles, mut residue) = extract_bundles(&f, None);
+        let mapping: HashMap<String, String> = HashMap::from([
+            ("Stream".into(), "contract".into()),
+            ("Adapter".into(), "server".into()),
+        ]);
+        let report = apply_member_visibility_bumps_to_pub(&mut bundles, &mut residue, &mapping);
+        assert!(
+            report
+                .fields_bumped
+                .iter()
+                .any(|(s, f)| s == "Stream" && f == "receiver"),
+            "{report:?}"
+        );
+        let stream = bundles.iter().find(|b| b.name == "Stream").unwrap();
+        if let Item::Struct(s) = &stream.item
+            && let Fields::Named(named) = &s.fields
+        {
+            let receiver = named
+                .named
+                .iter()
+                .find(|f| f.ident.as_ref().map(|i| i.to_string()) == Some("receiver".into()))
+                .unwrap();
+            assert!(matches!(receiver.vis, Visibility::Public(_)));
+        } else {
+            panic!("expected named struct");
+        }
+    }
+
+    #[test]
     fn intra_module_field_access_does_not_bump() {
         let f: syn::File = parse_file(indoc! {"
             pub struct Report {
@@ -358,6 +515,39 @@ mod tests {
         ]);
         let report = apply_member_visibility_bumps(&mut bundles, &mut residue, &mapping);
         assert!(report.fields_bumped.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn turbofish_method_call_classified_as_method() {
+        let f: syn::File = syn::parse_str(indoc! {"
+            fn x(c: Foo) {
+                c.cast::<u32>();
+                c.into::<String>().push_str(\"y\");
+                Foo::from_output();
+            }
+        "})
+        .unwrap();
+        let acc = collect_dot_accesses(f.to_token_stream());
+        assert!(
+            acc.methods.contains("cast"),
+            "cast should be method (turbofish): {acc:?}"
+        );
+        assert!(
+            acc.methods.contains("into"),
+            "into should be method (turbofish): {acc:?}"
+        );
+        assert!(
+            acc.methods.contains("push_str"),
+            "push_str should be method: {acc:?}"
+        );
+        assert!(
+            acc.methods.contains("from_output"),
+            "associated function should be classified as method: {acc:?}"
+        );
+        assert!(
+            !acc.fields.contains("cast"),
+            "cast should not be classified as field: {acc:?}"
+        );
     }
 
     #[test]
@@ -384,5 +574,77 @@ mod tests {
                 .any(|(s, m)| s == "Config" && m == "into_runtime"),
             "{report:?}"
         );
+    }
+
+    #[test]
+    fn external_residue_method_call_bumps_bundle_method() {
+        let f: syn::File = parse_file(indoc! {"
+            pub struct Runtime;
+            impl Runtime {
+                fn stop_with_grace(&mut self) {}
+            }
+        "})
+        .unwrap();
+        let extra: syn::File = parse_file(indoc! {"
+            pub fn stop(runtime: &mut Runtime) {
+                runtime.stop_with_grace();
+            }
+        "})
+        .unwrap();
+        let (mut bundles, mut residue) = extract_bundles(&f, None);
+        let mapping: HashMap<String, String> =
+            HashMap::from([("Runtime".into(), "runtime".into())]);
+        let report = apply_member_visibility_bumps_with_extra_residue(
+            &mut bundles,
+            &mut residue,
+            &extra.items,
+            &mapping,
+        );
+        assert!(
+            report
+                .methods_bumped
+                .iter()
+                .any(|(s, m)| s == "Runtime" && m == "stop_with_grace"),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn cross_crate_method_call_bumps_to_pub() {
+        let f: syn::File = parse_file(indoc! {"
+            pub struct Stream;
+            impl Stream {
+                fn from_output() -> Self { Stream }
+            }
+            pub struct Adapter;
+            impl Adapter { pub fn use_it(&self) { let _ = Stream::from_output(); } }
+        "})
+        .unwrap();
+        let (mut bundles, mut residue) = extract_bundles(&f, None);
+        let mapping: HashMap<String, String> = HashMap::from([
+            ("Stream".into(), "contract".into()),
+            ("Adapter".into(), "server".into()),
+        ]);
+        let report = apply_member_visibility_bumps_to_pub(&mut bundles, &mut residue, &mapping);
+        assert!(
+            report
+                .methods_bumped
+                .iter()
+                .any(|(s, m)| s == "Stream" && m == "from_output"),
+            "{report:?}"
+        );
+        let stream = bundles.iter().find(|b| b.name == "Stream").unwrap();
+        let method = stream.impls[0]
+            .items
+            .iter()
+            .find_map(|item| {
+                if let ImplItem::Fn(f) = item {
+                    Some(f)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert!(matches!(method.vis, Visibility::Public(_)));
     }
 }

@@ -9,6 +9,9 @@
 //! generic inference) the kit exposes [`oracle::run_cargo_check`] so a driver can iterate
 //! against the compiler.
 
+pub mod crate_graph;
+pub mod crate_ingest;
+pub mod crate_split;
 pub mod driver;
 pub mod error;
 pub mod fs;
@@ -16,6 +19,7 @@ pub mod imports;
 pub mod items;
 pub mod members;
 pub mod module;
+pub mod module_crate_extract;
 pub mod oracle;
 pub mod visibility;
 

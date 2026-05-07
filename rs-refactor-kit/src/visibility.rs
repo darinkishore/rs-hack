@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
-use syn::{Item, Visibility};
+use syn::{Item, ItemImpl, Visibility};
 
 use crate::items::ItemBundle;
 
@@ -68,19 +68,21 @@ const fn item_visibility_mut(item: &mut Item) -> Option<&mut Visibility> {
 fn is_at_least_pub_crate(v: &Visibility) -> bool {
     match v {
         Visibility::Public(_) => true,
-        Visibility::Restricted(r) => {
-            // `pub(crate)` or `pub(in crate::...)` etc. We accept anything restricted to
-            // `crate` or wider as "good enough".
-            let path_segments: Vec<String> = r
-                .path
-                .segments
-                .iter()
-                .map(|s| s.ident.to_string())
-                .collect();
-            matches!(path_segments.first().map(String::as_str), Some("crate"))
-        }
+        Visibility::Restricted(r) => is_exact_crate_restricted(r),
         Visibility::Inherited => false,
     }
+}
+
+fn is_exact_crate_restricted(r: &syn::VisRestricted) -> bool {
+    r.path.segments.len() == 1
+        && r.path
+            .segments
+            .first()
+            .is_some_and(|segment| segment.ident == "crate")
+}
+
+const fn is_pub(v: &Visibility) -> bool {
+    matches!(v, Visibility::Public(_))
 }
 
 /// Items from the source file that aren't being moved (residue), addressable by name.
@@ -218,7 +220,7 @@ pub fn apply_visibility_bumps(bundles: &mut [ItemBundle], verdicts: &HashMap<Str
             continue;
         }
         if let Some(v) = item_visibility_mut(&mut b.item)
-            && matches!(v, Visibility::Inherited)
+            && !is_at_least_pub_crate(v)
         {
             *v = pub_crate.clone();
         }
@@ -244,9 +246,338 @@ pub fn apply_visibility_bumps_to_residue(
             continue;
         }
         if let Some(v) = item_visibility_mut(item)
-            && matches!(v, Visibility::Inherited)
+            && !is_at_least_pub_crate(v)
         {
             *v = pub_crate.clone();
+        }
+    }
+}
+
+/// Iteratively bump item visibility for private type leaks.
+///
+/// Any `Inherited`-vis bundle or residue item whose name appears in a reachable type
+/// position of a `pub`/`pub(crate)` item is bumped. This catches the
+/// `private_in_public` (warned-only, not error) case: `pub(crate) field: T` where `T`
+/// is otherwise private.
+///
+/// Reachable type positions:
+/// * named or tuple struct fields whose own vis is ≥ `pub(crate)`,
+/// * union fields whose own vis is ≥ `pub(crate)`,
+/// * variants of an enum whose own vis is ≥ `pub(crate)` (variants inherit enum vis),
+/// * function signatures (params + return type) when the fn vis is ≥ `pub(crate)`,
+/// * `const`/`static`/`type` declarations whose vis is ≥ `pub(crate)`,
+/// * inherent-impl method signatures when the method vis is ≥ `pub(crate)`.
+///
+/// Iterates to fixpoint so newly-bumped items can themselves expose further leaks.
+/// Returns the list of bumped names. Like the rest of the kit, the analysis is name-based:
+/// over-bumping is safe; missed bumps would surface as `private_interfaces` warnings.
+pub fn fix_type_leaks(bundles: &mut [ItemBundle], residue: &mut [Item]) -> Vec<String> {
+    let target: Visibility = syn::parse_str("pub(crate)").expect("pub(crate) is valid");
+    fix_type_leaks_with_visibility(bundles, residue, &target, is_at_least_pub_crate)
+}
+
+/// Like [`fix_type_leaks`], but leaked names are promoted to full `pub`.
+///
+/// This is the cross-crate extraction variant: once a type appears in a public
+/// field or signature, downstream crates need that type to be public too.
+pub fn fix_type_leaks_to_pub(bundles: &mut [ItemBundle], residue: &mut [Item]) -> Vec<String> {
+    let target: Visibility = syn::parse_str("pub").expect("pub is valid");
+    fix_type_leaks_with_visibility(bundles, residue, &target, is_pub)
+}
+
+fn fix_type_leaks_with_visibility(
+    bundles: &mut [ItemBundle],
+    residue: &mut [Item],
+    target_visibility: &Visibility,
+    visibility_reaches: fn(&Visibility) -> bool,
+) -> Vec<String> {
+    let mut bumped = Vec::new();
+    loop {
+        let mut leaked: HashSet<String> = HashSet::new();
+        for b in bundles.iter() {
+            collect_leaks_from_item(&b.item, &mut leaked, visibility_reaches);
+            for imp in &b.impls {
+                collect_leaks_from_impl(imp, &mut leaked, visibility_reaches);
+            }
+        }
+        for item in residue.iter() {
+            collect_leaks_from_item(item, &mut leaked, visibility_reaches);
+            if let Item::Impl(imp) = item {
+                collect_leaks_from_impl(imp, &mut leaked, visibility_reaches);
+            }
+        }
+
+        let mut changed = false;
+        for b in bundles.iter_mut() {
+            if !leaked.contains(b.name.as_str()) {
+                continue;
+            }
+            if item_visibility(&b.item).is_some_and(|v| !visibility_reaches(v)) {
+                if matches!(target_visibility, Visibility::Public(_)) {
+                    allow_missing_docs_on_item(&mut b.item);
+                    allow_private_interfaces_on_item(&mut b.item);
+                }
+                let Some(v) = item_visibility_mut(&mut b.item) else {
+                    continue;
+                };
+                *v = target_visibility.clone();
+                bumped.push(b.name.clone());
+                changed = true;
+            }
+        }
+        for item in residue.iter_mut() {
+            let Some((name, _)) = crate::items::item_name(item) else {
+                continue;
+            };
+            if !leaked.contains(name.as_str()) {
+                continue;
+            }
+            if item_visibility(item).is_some_and(|v| !visibility_reaches(v)) {
+                if matches!(target_visibility, Visibility::Public(_)) {
+                    allow_missing_docs_on_item(item);
+                    allow_private_interfaces_on_item(item);
+                }
+                let Some(v) = item_visibility_mut(item) else {
+                    continue;
+                };
+                *v = target_visibility.clone();
+                bumped.push(name);
+                changed = true;
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+    bumped
+}
+
+fn allow_missing_docs_on_item(item: &mut Item) {
+    let Some(attrs) = item_attrs_mut(item) else {
+        return;
+    };
+    let already_allowed = attrs.iter().any(|attr| {
+        attr.path().is_ident("allow") && attr.to_token_stream().to_string().contains("missing_docs")
+    });
+    let has_docs = attrs.iter().any(|attr| attr.path().is_ident("doc"));
+    if !already_allowed && !has_docs {
+        attrs.push(syn::parse_quote!(#[allow(missing_docs)]));
+    }
+}
+
+fn allow_private_interfaces_on_item(item: &mut Item) {
+    let Some(attrs) = item_attrs_mut(item) else {
+        return;
+    };
+    let already_allowed = attrs.iter().any(|attr| {
+        attr.path().is_ident("allow")
+            && attr
+                .to_token_stream()
+                .to_string()
+                .contains("private_interfaces")
+    });
+    if !already_allowed {
+        attrs.push(syn::parse_quote!(#[allow(private_interfaces)]));
+    }
+}
+
+const fn item_attrs_mut(item: &mut Item) -> Option<&mut Vec<syn::Attribute>> {
+    let attrs = match item {
+        Item::Struct(item) => &mut item.attrs,
+        Item::Enum(item) => &mut item.attrs,
+        Item::Trait(item) => &mut item.attrs,
+        Item::TraitAlias(item) => &mut item.attrs,
+        Item::Fn(item) => &mut item.attrs,
+        Item::Const(item) => &mut item.attrs,
+        Item::Static(item) => &mut item.attrs,
+        Item::Type(item) => &mut item.attrs,
+        Item::Mod(item) => &mut item.attrs,
+        Item::Union(item) => &mut item.attrs,
+        _ => return None,
+    };
+    Some(attrs)
+}
+
+fn collect_leaks_from_item(
+    item: &Item,
+    out: &mut HashSet<String>,
+    visibility_reaches: fn(&Visibility) -> bool,
+) {
+    let item_pub = item_visibility(item).is_some_and(visibility_reaches);
+    match item {
+        Item::Struct(s) => match &s.fields {
+            syn::Fields::Named(named) => {
+                for f in &named.named {
+                    if visibility_reaches(&f.vis) {
+                        walk_type_idents(f.ty.to_token_stream(), out);
+                    }
+                }
+            }
+            syn::Fields::Unnamed(unnamed) => {
+                for f in &unnamed.unnamed {
+                    if visibility_reaches(&f.vis) {
+                        walk_type_idents(f.ty.to_token_stream(), out);
+                    }
+                }
+            }
+            syn::Fields::Unit => {}
+        },
+        Item::Enum(e) if item_pub => {
+            for variant in &e.variants {
+                for f in variant.fields.iter() {
+                    walk_type_idents(f.ty.to_token_stream(), out);
+                }
+            }
+        }
+        Item::Union(u) => {
+            for f in &u.fields.named {
+                if visibility_reaches(&f.vis) {
+                    walk_type_idents(f.ty.to_token_stream(), out);
+                }
+            }
+        }
+        Item::Fn(f) if item_pub => {
+            collect_leaks_from_signature(&f.sig, out);
+        }
+        Item::Const(c) if item_pub => {
+            walk_type_idents(c.ty.to_token_stream(), out);
+        }
+        Item::Static(s) if item_pub => {
+            walk_type_idents(s.ty.to_token_stream(), out);
+        }
+        Item::Type(t) if item_pub => {
+            collect_leaks_from_generics(&t.generics, out);
+            walk_type_idents(t.ty.to_token_stream(), out);
+        }
+        Item::Use(u) if item_pub => collect_leaks_from_use_tree(&u.tree, out),
+        Item::Trait(t) if item_pub => {
+            collect_leaks_from_generics(&t.generics, out);
+            for bound in &t.supertraits {
+                walk_type_idents(bound.to_token_stream(), out);
+            }
+            for item in &t.items {
+                match item {
+                    syn::TraitItem::Fn(f) => collect_leaks_from_signature(&f.sig, out),
+                    syn::TraitItem::Type(t) => {
+                        collect_leaks_from_generics(&t.generics, out);
+                        for bound in &t.bounds {
+                            walk_type_idents(bound.to_token_stream(), out);
+                        }
+                    }
+                    syn::TraitItem::Const(c) => walk_type_idents(c.ty.to_token_stream(), out),
+                    _ => {}
+                }
+            }
+        }
+        Item::TraitAlias(t) if item_pub => {
+            collect_leaks_from_generics(&t.generics, out);
+            for bound in &t.bounds {
+                walk_type_idents(bound.to_token_stream(), out);
+            }
+        }
+        _ => {}
+    }
+    if item_pub {
+        match item {
+            Item::Struct(s) => collect_leaks_from_generics(&s.generics, out),
+            Item::Enum(e) => collect_leaks_from_generics(&e.generics, out),
+            Item::Union(u) => collect_leaks_from_generics(&u.generics, out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_leaks_from_impl(
+    imp: &ItemImpl,
+    out: &mut HashSet<String>,
+    visibility_reaches: fn(&Visibility) -> bool,
+) {
+    // Trait impl methods inherit visibility from the trait — bumping won't help.
+    if imp.trait_.is_some() {
+        return;
+    }
+    for impl_item in &imp.items {
+        if let syn::ImplItem::Fn(f) = impl_item
+            && visibility_reaches(&f.vis)
+        {
+            collect_leaks_from_signature(&f.sig, out);
+        }
+    }
+}
+
+fn collect_leaks_from_signature(sig: &syn::Signature, out: &mut HashSet<String>) {
+    collect_leaks_from_generics(&sig.generics, out);
+    for arg in &sig.inputs {
+        if let syn::FnArg::Typed(pt) = arg {
+            walk_type_idents(pt.ty.to_token_stream(), out);
+        }
+    }
+    if let syn::ReturnType::Type(_, ty) = &sig.output {
+        walk_type_idents(ty.to_token_stream(), out);
+    }
+}
+
+fn collect_leaks_from_generics(generics: &syn::Generics, out: &mut HashSet<String>) {
+    for param in &generics.params {
+        match param {
+            syn::GenericParam::Type(param) => {
+                for bound in &param.bounds {
+                    walk_type_idents(bound.to_token_stream(), out);
+                }
+                if let Some(default) = &param.default {
+                    walk_type_idents(default.to_token_stream(), out);
+                }
+            }
+            syn::GenericParam::Const(param) => {
+                walk_type_idents(param.ty.to_token_stream(), out);
+                if let Some(default) = &param.default {
+                    walk_type_idents(default.to_token_stream(), out);
+                }
+            }
+            syn::GenericParam::Lifetime(param) => {
+                for bound in &param.bounds {
+                    walk_type_idents(bound.to_token_stream(), out);
+                }
+            }
+        }
+    }
+    if let Some(where_clause) = &generics.where_clause {
+        for predicate in &where_clause.predicates {
+            walk_type_idents(predicate.to_token_stream(), out);
+        }
+    }
+}
+
+fn collect_leaks_from_use_tree(tree: &syn::UseTree, out: &mut HashSet<String>) {
+    match tree {
+        syn::UseTree::Path(path) => {
+            out.insert(path.ident.to_string());
+            collect_leaks_from_use_tree(&path.tree, out);
+        }
+        syn::UseTree::Name(name) => {
+            out.insert(name.ident.to_string());
+        }
+        syn::UseTree::Rename(rename) => {
+            out.insert(rename.ident.to_string());
+        }
+        syn::UseTree::Group(group) => {
+            for tree in &group.items {
+                collect_leaks_from_use_tree(tree, out);
+            }
+        }
+        syn::UseTree::Glob(_) => {}
+    }
+}
+
+fn walk_type_idents(ts: TokenStream, out: &mut HashSet<String>) {
+    for tt in ts {
+        match tt {
+            TokenTree::Ident(i) => {
+                out.insert(i.to_string());
+            }
+            TokenTree::Group(g) => walk_type_idents(g.stream(), out),
+            _ => {}
         }
     }
 }
@@ -349,6 +680,40 @@ mod tests {
     }
 
     #[test]
+    fn apply_bumps_widens_pub_super_to_pub_crate() {
+        let f = parse_file(indoc! {"
+            pub(super) fn helper() {}
+            pub struct User;
+            impl User { fn x(&self) { helper() } }
+        "})
+        .unwrap();
+        let (mut bundles, _) = extract_bundles(&f, None);
+        let verdicts = analyze_visibility(&bundles, None, &[]);
+        apply_visibility_bumps(&mut bundles, &verdicts);
+        let helper = bundles.iter().find(|b| b.name == "helper").unwrap();
+        let vis = item_visibility(&helper.item).unwrap();
+        assert!(matches!(vis, Visibility::Restricted(_)));
+        assert!(is_at_least_pub_crate(vis));
+    }
+
+    #[test]
+    fn apply_bumps_widens_pub_in_crate_submodule_to_pub_crate() {
+        let f = parse_file(indoc! {"
+            pub(in crate::narrow) fn helper() {}
+            pub struct User;
+            impl User { fn x(&self) { helper() } }
+        "})
+        .unwrap();
+        let (mut bundles, _) = extract_bundles(&f, None);
+        let verdicts = analyze_visibility(&bundles, None, &[]);
+        apply_visibility_bumps(&mut bundles, &verdicts);
+        let helper = bundles.iter().find(|b| b.name == "helper").unwrap();
+        let vis = item_visibility(&helper.item).unwrap();
+        assert_eq!(vis.to_token_stream().to_string(), "pub (crate)");
+        assert!(is_at_least_pub_crate(vis));
+    }
+
+    #[test]
     fn intra_module_reference_does_not_bump() {
         // helper and entry both go to module `utils` — helper should stay private.
         let f = parse_file(indoc! {"
@@ -380,6 +745,153 @@ mod tests {
         ]);
         let verdicts = analyze_visibility(&bundles, Some(&mapping), &[]);
         assert_eq!(verdicts.get("helper"), Some(&VisVerdict::BumpToPubCrate));
+    }
+
+    #[test]
+    fn type_leak_through_pub_crate_field_gets_bumped() {
+        // The `state` field is pub(crate) on a public Adapter, but its type Inner is
+        // private. Without the leak pass that's a `private_interfaces` warning.
+        let f = parse_file(indoc! {"
+            struct Inner;
+            pub struct Adapter {
+                pub(crate) state: Inner,
+            }
+        "})
+        .unwrap();
+        let (mut bundles, mut residue) = extract_bundles(&f, None);
+        let bumped = fix_type_leaks(&mut bundles, &mut residue);
+        assert!(bumped.contains(&"Inner".to_string()), "{bumped:?}");
+        let inner = bundles.iter().find(|b| b.name == "Inner").unwrap();
+        assert!(matches!(
+            item_visibility(&inner.item).unwrap(),
+            Visibility::Restricted(_)
+        ));
+    }
+
+    #[test]
+    fn type_leak_through_generics_gets_bumped() {
+        // The leak might be nested inside a generic: pub(crate) field: Arc<Mutex<Inner>>.
+        let f = parse_file(indoc! {"
+            struct Inner;
+            pub struct Adapter {
+                pub(crate) state: std::sync::Arc<std::sync::Mutex<Inner>>,
+            }
+        "})
+        .unwrap();
+        let (mut bundles, mut residue) = extract_bundles(&f, None);
+        let bumped = fix_type_leaks(&mut bundles, &mut residue);
+        assert!(bumped.contains(&"Inner".to_string()), "{bumped:?}");
+    }
+
+    #[test]
+    fn type_leak_pass_iterates_to_fixpoint() {
+        // A→B→C chain. A is public, A's pub(crate) field is B, B's pub(crate) field is C.
+        // After the first iteration B is bumped; after the second, C is bumped.
+        let f = parse_file(indoc! {"
+            struct C;
+            struct B { pub(crate) inner: C }
+            pub struct A { pub(crate) inner: B }
+        "})
+        .unwrap();
+        let (mut bundles, mut residue) = extract_bundles(&f, None);
+        let bumped = fix_type_leaks(&mut bundles, &mut residue);
+        assert!(bumped.contains(&"B".to_string()), "{bumped:?}");
+        assert!(bumped.contains(&"C".to_string()), "{bumped:?}");
+    }
+
+    #[test]
+    fn type_leak_pass_skips_private_struct_with_private_field() {
+        // Private struct with private field — no leak, no bump.
+        let f = parse_file(indoc! {"
+            struct Hidden;
+            struct Container { x: Hidden }
+        "})
+        .unwrap();
+        let (mut bundles, mut residue) = extract_bundles(&f, None);
+        let bumped = fix_type_leaks(&mut bundles, &mut residue);
+        assert!(bumped.is_empty(), "{bumped:?}");
+    }
+
+    #[test]
+    fn type_leak_through_pub_fn_signature() {
+        let f = parse_file(indoc! {"
+            struct Hidden;
+            pub fn make() -> Hidden { Hidden }
+        "})
+        .unwrap();
+        let (mut bundles, mut residue) = extract_bundles(&f, None);
+        let bumped = fix_type_leaks(&mut bundles, &mut residue);
+        assert!(bumped.contains(&"Hidden".to_string()), "{bumped:?}");
+    }
+
+    #[test]
+    fn pub_crate_type_leak_is_promoted_to_pub_for_cross_crate_split() {
+        let f = parse_file(indoc! {"
+            pub(crate) struct Hidden;
+            pub struct Api {
+                pub value: Hidden,
+            }
+        "})
+        .unwrap();
+        let (mut bundles, mut residue) = extract_bundles(&f, None);
+        let bumped = fix_type_leaks_to_pub(&mut bundles, &mut residue);
+        assert!(bumped.contains(&"Hidden".to_string()), "{bumped:?}");
+        let hidden = bundles.iter().find(|b| b.name == "Hidden").unwrap();
+        assert!(matches!(
+            item_visibility(&hidden.item).unwrap(),
+            Visibility::Public(_)
+        ));
+    }
+
+    #[test]
+    fn type_leak_through_pub_const_type() {
+        let f = parse_file(indoc! {"
+            struct Hidden;
+            pub const X: Option<Hidden> = None;
+        "})
+        .unwrap();
+        let (mut bundles, mut residue) = extract_bundles(&f, None);
+        let bumped = fix_type_leaks(&mut bundles, &mut residue);
+        assert!(bumped.contains(&"Hidden".to_string()), "{bumped:?}");
+    }
+
+    #[test]
+    fn type_leak_through_inherent_impl_method() {
+        let f = parse_file(indoc! {"
+            struct Hidden;
+            pub struct Owner;
+            impl Owner {
+                pub fn make() -> Hidden { Hidden }
+            }
+        "})
+        .unwrap();
+        let (mut bundles, mut residue) = extract_bundles(&f, None);
+        let bumped = fix_type_leaks(&mut bundles, &mut residue);
+        assert!(bumped.contains(&"Hidden".to_string()), "{bumped:?}");
+    }
+
+    #[test]
+    fn type_leak_through_pub_where_clause() {
+        let f = parse_file(indoc! {"
+            trait Hidden {}
+            pub fn make<T>() where T: Hidden {}
+        "})
+        .unwrap();
+        let (mut bundles, mut residue) = extract_bundles(&f, None);
+        let bumped = fix_type_leaks(&mut bundles, &mut residue);
+        assert!(bumped.contains(&"Hidden".to_string()), "{bumped:?}");
+    }
+
+    #[test]
+    fn type_leak_through_pub_use_reexport() {
+        let f = parse_file(indoc! {"
+            struct Hidden;
+            pub use Hidden as PublicHidden;
+        "})
+        .unwrap();
+        let (mut bundles, mut residue) = extract_bundles(&f, None);
+        let bumped = fix_type_leaks(&mut bundles, &mut residue);
+        assert!(bumped.contains(&"Hidden".to_string()), "{bumped:?}");
     }
 
     #[test]

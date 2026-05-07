@@ -107,6 +107,7 @@ impl Refactor {
 
     /// Write all staged changes to disk. Creates parent dirs as needed.
     pub fn apply(&self) -> Result<()> {
+        let mut deleted_parents = Vec::new();
         for change in self.changes() {
             match change.kind {
                 ChangeKind::Create | ChangeKind::Update => {
@@ -128,8 +129,16 @@ impl Refactor {
                             source: e,
                         })?;
                     }
+                    if let Some(parent) = change.path.parent() {
+                        deleted_parents.push(parent.to_path_buf());
+                    }
                 }
             }
+        }
+        deleted_parents.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+        deleted_parents.dedup();
+        for dir in deleted_parents {
+            let _ = std::fs::remove_dir(&dir);
         }
         Ok(())
     }
